@@ -1,54 +1,71 @@
+import ast
+
+
 def read_uploaded_file(uploaded_file) -> str:
     return uploaded_file.read().decode("utf-8")
 
+
+def _build_docstring(fn, indent: str) -> list[str]:
+    """Return the docstring for one documented function as indented lines."""
+    text = [fn.description]
+    if fn.parameters:
+        text += ["", "Args:"]
+        for param in fn.parameters:
+            text += [f"    {line}" for line in param.splitlines()]
+    text += ["", "Returns:"] + [f"    {line}" for line in fn.returns.splitlines()]
+    text += ["", "Example:"] + [f"    {line}" for line in fn.example.splitlines()]
+
+    # Escape anything that would end the docstring early or act as an escape code
+    body = "\n".join(text).replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+    lines = ['"""', *body.split("\n"), '"""']
+    return [f"{indent}{line}" if line.strip() else "" for line in lines]
+
+
 def inject_docs_into_code(code: str, doc) -> str:
+    """Add generated docstrings to the code, replacing any that already exist.
+
+    Uses Python's ast module to find where each function body starts, so
+    multi-line signatures, async functions and existing docstrings all work.
+    """
+    code = code.replace("\r\n", "\n")
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        raise ValueError(f"The code isn't valid Python (line {e.lineno}: {e.msg})") from e
+
     lines = code.split("\n")
-    result = []
-    fn_names = {fn.name: fn for fn in doc.functions}
-    
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        stripped = line.lstrip()
-        indent = line[:len(line) - len(stripped)]
-        
-        # Check if this line is a function definition
-        if stripped.startswith("def "):
-            fn_name = stripped.split("(")[0].replace("def ", "").strip()
-            
-            if fn_name in fn_names:
-                fn = fn_names[fn_name]
-                
-                # Build the docstring
-                params_text = "\n".join([f"{indent}        {p}" for p in fn.parameters])
-                docstring = (
-                    f'{indent}    """\n'
-                    f'{indent}    {fn.description}\n\n'
-                    f'{indent}    Args:\n'
-                    f'{params_text}\n\n'
-                    f'{indent}    Returns:\n'
-                    f'{indent}        {fn.returns}\n\n'
-                    f'{indent}    Example:\n'
-                    f'{indent}        {fn.example}\n'
-                    f'{indent}    """\n'
-                )
-                
-                result.append(line)  # the def line itself
-                i += 1
-                
-                # Skip any existing docstring
-                if i < len(lines) and '"""' in lines[i]:
-                    while i < len(lines) and '"""' not in lines[i][lines[i].index('"""')+3:]:
-                        i += 1
-                    i += 1
-                
-                result.append(docstring)
+    fn_docs = {fn.name: fn for fn in doc.functions}
+    edits = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name not in fn_docs:
+            continue
+
+        first = node.body[0]
+        # A decorated inner function starts at its first decorator
+        decorators = getattr(first, "decorator_list", [])
+        start = min([first.lineno] + [d.lineno for d in decorators]) - 1
+        indent = lines[start][:len(lines[start]) - len(lines[start].lstrip())]
+
+        # Skip one-liners such as "def f(): return 1", which have no room for a docstring
+        if lines[start][:first.col_offset].strip() and not decorators:
+            continue
+
+        end = start
+        if ast.get_docstring(node, clean=False) is not None:
+            end = first.end_lineno
+            # Leave it alone if other code shares the docstring's last line
+            if len(node.body) > 1 and node.body[1].lineno == first.end_lineno:
                 continue
-        
-        result.append(line)
-        i += 1
-    
-    return "\n".join(result)
+        edits.append((start, end, _build_docstring(fn_docs[node.name], indent)))
+
+    # Work from the bottom up so earlier line numbers stay correct
+    for start, end, docstring in sorted(edits, key=lambda e: e[0], reverse=True):
+        lines[start:end] = docstring
+
+    return "\n".join(lines)
 
 
 def to_markdown(doc) -> str:

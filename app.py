@@ -1,6 +1,5 @@
 import streamlit as st
 from chain import generate_docs
-from utils import read_uploaded_file, to_markdown
 from utils import read_uploaded_file, to_markdown, inject_docs_into_code
 
 st.set_page_config(page_title="Python Doc Generator", layout="wide")
